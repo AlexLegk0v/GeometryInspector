@@ -1,0 +1,10 @@
+[general]
+name=GeoMedia Geometry Inspector
+qgisMinimumVersion=3.34
+qgisMaximumVersion=3.99
+description=Инспектор геометрии выбранного объекта по аналогии с GeoMedia
+version=1.0.0
+author=GIS Developer
+email=dev@example.com
+about=Показывает структуру геометрии, части, кольца и координаты вершин с подсветкой на карте.
+category=Vector
