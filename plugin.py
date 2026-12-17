@@ -20,14 +20,18 @@ class GeomediaInspectorPlugin:
         self.iface.addPluginToVectorMenu("&Инспектор геометрии", self.action)
 
         self.dock = GeometryInspectorDock(self.iface)
-        self.dock.visibilityChanged.connect(self.action.setChecked)
+        self.dock.visibilityChanged.connect(self._on_dock_visibility_changed)
         self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock)
         self.dock.hide()
+
+    def _on_dock_visibility_changed(self, visible):
+        self.action.setChecked(visible)
+        self.dock.set_active_state(visible)
 
     def toggle_dock(self, checked):
         if checked:
             self.dock.show()
-            self.dock.refresh_from_selection()
+            self.dock.raise_()
         else:
             self.dock.hide()
 
