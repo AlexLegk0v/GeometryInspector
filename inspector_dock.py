@@ -5,10 +5,10 @@ from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QKeySequence, QCursor, QIcon
 from qgis.PyQt.QtWidgets import (
     QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem,
-    QHeaderView, QPushButton, QTextEdit, QTabWidget, QApplication,
-    QMenu, QComboBox, QSpinBox, QShortcut, QFileDialog,
-    QAbstractItemView, QCheckBox, QSplitter
+    QTreeWidget, QTreeWidgetItem, QHeaderView, QPushButton,
+    QTextEdit, QTabWidget, QApplication, QMenu, QComboBox,
+    QSpinBox, QShortcut, QFileDialog, QAbstractItemView,
+    QCheckBox, QSplitter
 )
 from qgis.core import (
     QgsWkbTypes, QgsVectorLayer, QgsGeometry, QgsPoint, QgsPointXY,
@@ -16,7 +16,6 @@ from qgis.core import (
     QgsCircularString, QgsCompoundCurve, QgsCurvePolygon, QgsLineString
 )
 from qgis.gui import QgsRubberBand, QgsMapToolIdentify
-
 
 class IdentifyAnyVectorMapTool(QgsMapToolIdentify):
     featurePicked = pyqtSignal(object, object)
@@ -46,6 +45,7 @@ class IdentifyAnyVectorMapTool(QgsMapToolIdentify):
             if chosen in actions:
                 lyr, feat = actions[chosen]
                 self.featurePicked.emit(lyr, feat)
+
 class GeometryInspectorDock(QDockWidget):
     def __init__(self, iface):
         super().__init__("Инспектор геометрии", iface.mainWindow())
@@ -147,6 +147,7 @@ class GeometryInspectorDock(QDockWidget):
         settings_bar.addWidget(self.chk_metrics)
 
         layout.addLayout(settings_bar)
+
         tabs = QTabWidget()
 
         tab_main = QWidget()
@@ -155,16 +156,17 @@ class GeometryInspectorDock(QDockWidget):
 
         v_splitter = QSplitter(Qt.Vertical)
 
-        self.info_table = QTableWidget()
-        self.info_table.setColumnCount(2)
-        self.info_table.setHorizontalHeaderLabels(["Параметр", "Значение"])
-        self.info_table.verticalHeader().setVisible(False)
-        self.info_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.info_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.info_table.setAlternatingRowColors(True)
-        self.info_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.info_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        v_splitter.addWidget(self.info_table)
+        self.info_tree = QTreeWidget()
+        self.info_tree.setColumnCount(2)
+        self.info_tree.setHeaderLabels(["Параметр", "Значение"])
+        self.info_tree.setAlternatingRowColors(True)
+        self.info_tree.setUniformRowHeights(True)
+        self.info_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.info_tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.info_tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.info_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.info_tree.customContextMenuRequested.connect(self._on_info_context_menu)
+        v_splitter.addWidget(self.info_tree)
 
         bottom_widget = QWidget()
         bottom_layout = QVBoxLayout(bottom_widget)
@@ -184,7 +186,7 @@ class GeometryInspectorDock(QDockWidget):
         bottom_layout.addWidget(self.lbl_selection_stats)
 
         v_splitter.addWidget(bottom_widget)
-        v_splitter.setSizes([150, 320])
+        v_splitter.setSizes([170, 310])
         main_layout.addWidget(v_splitter)
 
         copy_bar = QHBoxLayout()
@@ -234,6 +236,10 @@ class GeometryInspectorDock(QDockWidget):
         layout.addWidget(tabs)
         self.setWidget(container)
     def _setup_shortcuts(self):
+        self.sc_copy_info = QShortcut(QKeySequence("Ctrl+C"), self.info_tree)
+        self.sc_copy_info.setContext(Qt.WidgetWithChildrenShortcut)
+        self.sc_copy_info.activated.connect(self.copy_selected_info)
+
         self.sc_copy_sel = QShortcut(QKeySequence("Ctrl+C"), self.tree)
         self.sc_copy_sel.setContext(Qt.WidgetWithChildrenShortcut)
         self.sc_copy_sel.activated.connect(self.copy_selected_item)
@@ -411,7 +417,6 @@ class GeometryInspectorDock(QDockWidget):
             tr = QgsCoordinateTransform(target_crs, map_crs, QgsProject.instance())
             return tr.transform(pxy)
         return pxy
-
     def _calc_segment_metrics(self, p1: QgsPoint, p2: QgsPoint):
         dx = p2.x() - p1.x()
         dy = p2.y() - p1.y()
@@ -489,7 +494,7 @@ class GeometryInspectorDock(QDockWidget):
 
     def _clear_ui(self, message: str):
         self.clear_highlights()
-        self.info_table.setRowCount(0)
+        self.info_tree.clear()
         self.tree.clear()
         self.txt_wkt.clear()
         self.all_vertices.clear()
@@ -529,7 +534,7 @@ class GeometryInspectorDock(QDockWidget):
             return
 
         self.clear_highlights()
-        self.info_table.setRowCount(0)
+        self.info_tree.clear()
         self.tree.clear()
         self.txt_wkt.clear()
         self.all_vertices.clear()
@@ -559,7 +564,7 @@ class GeometryInspectorDock(QDockWidget):
             self.btn_copy_wkt.setEnabled(False)
             self.btn_export_csv.setEnabled(total > 1)
             self.btn_export_geojson.setEnabled(total > 1)
-            self._fill_info_table([("Геометрия", "Пустая (NULL / Empty)")])
+            self._fill_info_tree([("Общие сведения", [("Геометрия", "Пустая (NULL / Empty)")])])
             return
 
         raw_geom = feat.geometry()
@@ -580,11 +585,16 @@ class GeometryInspectorDock(QDockWidget):
         if linear_geom and not linear_geom.isEmpty():
             self.part_highlight.setToGeometry(linear_geom, None)
 
-    def _fill_info_table(self, pairs):
-        self.info_table.setRowCount(len(pairs))
-        for r, (k, v) in enumerate(pairs):
-            self.info_table.setItem(r, 0, QTableWidgetItem(str(k)))
-            self.info_table.setItem(r, 1, QTableWidgetItem(str(v)))
+    def _fill_info_tree(self, sections):
+        self.info_tree.clear()
+        for group_title, items in sections:
+            group_item = QTreeWidgetItem(self.info_tree, [group_title, ""])
+            font = group_item.font(0)
+            font.setBold(True)
+            group_item.setFont(0, font)
+            for k, v in items:
+                QTreeWidgetItem(group_item, [str(k), str(v)])
+            group_item.setExpanded(True)
 
     def _is_closed_ring(self, pts_list) -> bool:
         if len(pts_list) < 4:
@@ -606,25 +616,33 @@ class GeometryInspectorDock(QDockWidget):
 
         if build_ui:
             self._configure_tree_columns(has_z, has_m)
-            info_pairs = [
+            general_items = [
                 ("Тип геометрии", QgsWkbTypes.displayString(wkb_type)),
                 ("Слой", ctx_layer.name() if ctx_layer else "—"),
-                ("Выбранная СК", target_crs.authid()),
-                ("СК слоя", ctx_layer.crs().authid() if ctx_layer else "—"),
                 ("Размерность", f"Z: {'Да' if has_z else 'Нет'}, M: {'Да' if has_m else 'Нет'}"),
                 ("Кривые / дуги", "Да (Curved)" if has_curves else "Нет"),
                 ("Валидность", "Валидна" if geom.isGeosValid() else "Невалидна"),
             ]
+            crs_items = [
+                ("Выбранная СК", target_crs.authid()),
+                ("СК слоя", ctx_layer.crs().authid() if ctx_layer else "—"),
+            ]
+            metrics_items = []
             if geom_type == QgsWkbTypes.PolygonGeometry:
-                info_pairs.append(("Площадь", f"{geom.area():.{prec}f}"))
-                info_pairs.append(("Периметр", f"{geom.length():.{prec}f}"))
+                metrics_items.append(("Площадь", f"{geom.area():.{prec}f}"))
+                metrics_items.append(("Периметр", f"{geom.length():.{prec}f}"))
             elif geom_type == QgsWkbTypes.LineGeometry:
-                info_pairs.append(("Длина", f"{geom.length():.{prec}f}"))
+                metrics_items.append(("Длина", f"{geom.length():.{prec}f}"))
 
             bbox = geom.boundingBox()
-            info_pairs.append(("BBox X", f"{bbox.xMinimum():.{prec}f} .. {bbox.xMaximum():.{prec}f}"))
-            info_pairs.append(("BBox Y", f"{bbox.yMinimum():.{prec}f} .. {bbox.yMaximum():.{prec}f}"))
-            self._fill_info_table(info_pairs)
+            metrics_items.append(("BBox X", f"{bbox.xMinimum():.{prec}f} .. {bbox.xMaximum():.{prec}f}"))
+            metrics_items.append(("BBox Y", f"{bbox.yMinimum():.{prec}f} .. {bbox.yMaximum():.{prec}f}"))
+
+            self._fill_info_tree([
+                ("Основные сведения", general_items),
+                ("Система координат", crs_items),
+                ("Метрики и границы", metrics_items),
+            ])
 
             struct_root = QTreeWidgetItem(self.tree, ["Вся геометрия", f"Частей: {abs_geom.partCount()}"])
         else:
@@ -963,6 +981,7 @@ class GeometryInspectorDock(QDockWidget):
         self.lbl_selection_stats.setText(
             f"Выделено элементов: {len(items)} | Сумма длин сегментов: {total_selected_length:.{prec}f}"
         )
+
     def _format_points(self, points, sep="\t"):
         if not points or not self.current_geom:
             return ""
@@ -1018,6 +1037,45 @@ class GeometryInspectorDock(QDockWidget):
         if text:
             QApplication.clipboard().setText(text)
             self.iface.messageBar().pushInfo("Инспектор геометрии", "WKT скопирован в буфер обмена")
+
+    def copy_selected_info(self, values_only: bool = False):
+        if not self.is_inspector_active:
+            return
+        items = self.info_tree.selectedItems()
+        if not items:
+            return
+
+        lines = []
+        for it in items:
+            k = it.text(0).strip()
+            v = it.text(1).strip()
+            if values_only:
+                if v:
+                    lines.append(v)
+            else:
+                lines.append(f"{k}\t{v}" if v else k)
+
+        text = "\n".join(lines)
+        if text:
+            QApplication.clipboard().setText(text)
+            self.iface.messageBar().pushInfo("Инспектор геометрии", "Параметры скопированы в буфер обмена")
+
+    def _on_info_context_menu(self, pos):
+        items = self.info_tree.selectedItems()
+        if not items:
+            item = self.info_tree.itemAt(pos)
+            if not item:
+                return
+            items = [item]
+
+        menu = QMenu(self)
+        act_val = menu.addAction("Копировать значение")
+        act_pair = menu.addAction("Копировать параметр и значение [Ctrl+C]")
+        action = menu.exec_(self.info_tree.viewport().mapToGlobal(pos))
+        if action == act_val:
+            self.copy_selected_info(values_only=True)
+        elif action == act_pair:
+            self.copy_selected_info(values_only=False)
 
     def _collect_export_features(self):
         if len(self.selected_features) <= 1:
@@ -1149,9 +1207,9 @@ class GeometryInspectorDock(QDockWidget):
         self.part_highlight.reset(QgsWkbTypes.LineGeometry)
         self.segment_highlight.reset(QgsWkbTypes.LineGeometry)
 
-    def cleanup(self):
-        self.is_inspector_active = False
-        if self.btn_pick_tool.isChecked():
-            self.btn_pick_tool.setChecked(False)
-        self._disconnect_signals()
-        self.clear_highlights()
+def cleanup(self):
+self.is_inspector_active = False
+if self.btn_pick_tool.isChecked():
+self.btn_pick_tool.setChecked(False)
+self._disconnect_signals()
+self.clear_highlights()
