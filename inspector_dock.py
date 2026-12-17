@@ -1,8 +1,8 @@
 import csv
 import json
 import math
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QColor, QFont, QKeySequence, QCursor
+from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.PyQt.QtGui import QColor, QFont, QKeySequence, QCursor, QIcon
 from qgis.PyQt.QtWidgets import (
     QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QPushButton,
@@ -14,7 +14,23 @@ from qgis.core import (
     QgsCoordinateTransform, QgsProject, QgsVertexId, QgsGeometryUtils,
     QgsCircularString, QgsCompoundCurve, QgsCurvePolygon, QgsLineString
 )
-from qgis.gui import QgsRubberBand
+from qgis.gui import QgsRubberBand, QgsMapToolIdentify
+
+
+class IdentifyAnyVectorMapTool(QgsMapToolIdentify):
+    featurePicked = pyqtSignal(object, object)
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self.setCursor(Qt.CrossCursor)
+
+    def canvasReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        results = self.identify(event.x(), event.y(), self.TopDownStopAtFirst, self.VectorLayer)
+        if results:
+            res = results[0]
+            self.featurePicked.emit(res.mLayer, res.mFeature)
 
 
 class GeometryInspectorDock(QDockWidget):
@@ -23,6 +39,11 @@ class GeometryInspectorDock(QDockWidget):
         self.iface = iface
         self.canvas = iface.mapCanvas()
         self.is_inspector_active = False
+
+        self.inspect_mode = "selection"
+        self.picked_layer = None
+        self.picked_feature = None
+
         self.current_layer = None
         self.selected_features = []
         self.current_index = 0
@@ -31,18 +52,19 @@ class GeometryInspectorDock(QDockWidget):
         self.all_vertices = []
         self.export_rows = []
 
-        # Подсветка выбранной вершины (красный круг)
+        self.identify_tool = IdentifyAnyVectorMapTool(self.canvas)
+        self.identify_tool.featurePicked.connect(self._on_feature_picked)
+        self.prev_map_tool = None
+
         self.vertex_marker = QgsRubberBand(self.canvas, QgsWkbTypes.PointGeometry)
         self.vertex_marker.setColor(QColor(255, 0, 0, 230))
         self.vertex_marker.setIcon(QgsRubberBand.ICON_CIRCLE)
         self.vertex_marker.setIconSize(12)
 
-        # Подсветка контура / части / группы (голубая линия)
         self.part_highlight = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
         self.part_highlight.setColor(QColor(0, 170, 255, 200))
         self.part_highlight.setWidth(3)
 
-        # Подсветка исходящего сегмента от выбранной вершины (оранжево-красная линия)
         self.segment_highlight = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
         self.segment_highlight.setColor(QColor(255, 110, 0, 240))
         self.segment_highlight.setWidth(4)
@@ -55,10 +77,15 @@ class GeometryInspectorDock(QDockWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(6, 6, 6, 6)
 
-        # Верхняя панель статуса и навигации по выделению
         top_bar = QHBoxLayout()
         self.lbl_header = QLabel("Выберите векторный объект на карте")
         self.lbl_header.setStyleSheet("font-weight: bold;")
+
+        self.btn_pick_tool = QPushButton(QIcon(":/images/themes/default/mActionIdentify.svg"), "")
+        self.btn_pick_tool.setCheckable(True)
+        self.btn_pick_tool.setFixedWidth(30)
+        self.btn_pick_tool.setToolTip("Указать объект на карте без изменения выделения (Alt+I)")
+        self.btn_pick_tool.toggled.connect(self._toggle_pick_tool)
 
         self.btn_prev = QPushButton("◀")
         self.btn_prev.setFixedWidth(28)
@@ -78,14 +105,13 @@ class GeometryInspectorDock(QDockWidget):
         self.btn_zoom.clicked.connect(self.zoom_to_feature)
 
         top_bar.addWidget(self.lbl_header, 1)
+        top_bar.addWidget(self.btn_pick_tool)
         top_bar.addWidget(self.btn_prev)
         top_bar.addWidget(self.btn_next)
         top_bar.addWidget(self.btn_zoom)
         layout.addLayout(top_bar)
 
-        # Панель настроек вывода (СК и точность)
         settings_bar = QHBoxLayout()
-
         settings_bar.addWidget(QLabel("СК:"))
         self.cmb_crs = QComboBox()
         self.cmb_crs.addItem("СК слоя", "layer")
@@ -101,13 +127,10 @@ class GeometryInspectorDock(QDockWidget):
         self.spin_precision.setToolTip("Количество знаков после запятой для координат")
         self.spin_precision.valueChanged.connect(self._render_current_feature)
         settings_bar.addWidget(self.spin_precision)
-
         layout.addLayout(settings_bar)
 
-        # Вкладки
         tabs = QTabWidget()
 
-        # Вкладка 1: Единое дерево (Структура + Дуги + Координаты + Углы/Длины)
         tab_tree = QWidget()
         tree_layout = QVBoxLayout(tab_tree)
         tree_layout.setContentsMargins(2, 2, 2, 2)
@@ -133,12 +156,10 @@ class GeometryInspectorDock(QDockWidget):
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         tree_layout.addWidget(self.tree)
 
-        # Информационная строка по выделенным сегментам/вершинам
         self.lbl_selection_stats = QLabel("Выделено элементов: 0 | Сумма длин сегментов: 0")
         self.lbl_selection_stats.setStyleSheet("color: #333; padding: 2px 4px; background: #f2f4f7; border-radius: 3px;")
         tree_layout.addWidget(self.lbl_selection_stats)
 
-        # Панель копирования
         copy_bar = QHBoxLayout()
         self.btn_copy_selected = QPushButton("Копировать выделенное (Ctrl+C)")
         self.btn_copy_selected.setEnabled(False)
@@ -152,16 +173,15 @@ class GeometryInspectorDock(QDockWidget):
         copy_bar.addWidget(self.btn_copy_all)
         tree_layout.addLayout(copy_bar)
 
-        # Панель экспорта
         export_bar = QHBoxLayout()
         self.btn_export_csv = QPushButton("Экспорт в CSV...")
         self.btn_export_csv.setEnabled(False)
-        self.btn_export_csv.setToolTip("Сохранить вершины, длины, углы и дуги (текущего или всех выделенных) в CSV")
+        self.btn_export_csv.setToolTip("Сохранить вершины, длины, углы и дуги в CSV")
         self.btn_export_csv.clicked.connect(self.export_to_csv)
 
         self.btn_export_geojson = QPushButton("Экспорт в GeoJSON...")
         self.btn_export_geojson.setEnabled(False)
-        self.btn_export_geojson.setToolTip("Сохранить геометрию и параметры (текущего или всех выделенных) в GeoJSON")
+        self.btn_export_geojson.setToolTip("Сохранить геометрию и параметры в GeoJSON")
         self.btn_export_geojson.clicked.connect(self.export_to_geojson)
 
         export_bar.addWidget(self.btn_export_csv)
@@ -170,7 +190,6 @@ class GeometryInspectorDock(QDockWidget):
 
         tabs.addTab(tab_tree, "Структура и координаты")
 
-        # Вкладка 2: WKT
         tab_wkt = QWidget()
         wkt_layout = QVBoxLayout(tab_wkt)
         wkt_layout.setContentsMargins(2, 2, 2, 2)
@@ -215,6 +234,42 @@ class GeometryInspectorDock(QDockWidget):
         self.sc_next.setContext(Qt.WidgetWithChildrenShortcut)
         self.sc_next.activated.connect(self.next_feature)
 
+        self.sc_pick = QShortcut(QKeySequence("Alt+I"), self)
+        self.sc_pick.setContext(Qt.WidgetWithChildrenShortcut)
+        self.sc_pick.activated.connect(self.btn_pick_tool.toggle)
+
+    def _toggle_pick_tool(self, checked: bool):
+        if checked:
+            if not self.is_inspector_active:
+                self.btn_pick_tool.blockSignals(True)
+                self.btn_pick_tool.setChecked(False)
+                self.btn_pick_tool.blockSignals(False)
+                return
+            self.prev_map_tool = self.canvas.mapTool()
+            self.canvas.setMapTool(self.identify_tool)
+        else:
+            if self.canvas.mapTool() == self.identify_tool:
+                if self.prev_map_tool and self.prev_map_tool != self.identify_tool:
+                    self.canvas.setMapTool(self.prev_map_tool)
+                else:
+                    self.iface.actionPan().trigger()
+
+    def _on_map_tool_changed(self, new_tool, old_tool):
+        if new_tool != self.identify_tool and self.btn_pick_tool.isChecked():
+            self.btn_pick_tool.blockSignals(True)
+            self.btn_pick_tool.setChecked(False)
+            self.btn_pick_tool.blockSignals(False)
+
+    def _on_feature_picked(self, layer, feature):
+        if not self.is_inspector_active or not isinstance(layer, QgsVectorLayer):
+            return
+        self.inspect_mode = "picked"
+        self.picked_layer = layer
+        self.picked_feature = feature
+        self.selected_features = [feature]
+        self.current_index = 0
+        self._render_current_feature()
+
     def set_active_state(self, active: bool):
         if self.is_inspector_active == active:
             return
@@ -224,7 +279,12 @@ class GeometryInspectorDock(QDockWidget):
             self._connect_signals()
             self._on_layer_changed(self.iface.activeLayer())
         else:
+            if self.btn_pick_tool.isChecked():
+                self.btn_pick_tool.setChecked(False)
             self._disconnect_signals()
+            self.inspect_mode = "selection"
+            self.picked_layer = None
+            self.picked_feature = None
             self._clear_ui("Инспектор закрыт")
 
     def _connect_signals(self):
@@ -234,6 +294,10 @@ class GeometryInspectorDock(QDockWidget):
             pass
         try:
             self.canvas.destinationCrsChanged.connect(self._on_project_crs_changed)
+        except Exception:
+            pass
+        try:
+            self.canvas.mapToolSet.connect(self._on_map_tool_changed)
         except Exception:
             pass
 
@@ -251,6 +315,10 @@ class GeometryInspectorDock(QDockWidget):
             pass
         try:
             self.canvas.destinationCrsChanged.disconnect(self._on_project_crs_changed)
+        except Exception:
+            pass
+        try:
+            self.canvas.mapToolSet.disconnect(self._on_map_tool_changed)
         except Exception:
             pass
 
@@ -278,17 +346,24 @@ class GeometryInspectorDock(QDockWidget):
 
         self.refresh_from_selection()
 
+    def _get_active_context_layer(self):
+        if self.inspect_mode == "picked" and self.picked_layer:
+            return self.picked_layer
+        return self.current_layer
+
     def _get_target_crs(self):
-        if not self.current_layer:
+        ctx_layer = self._get_active_context_layer()
+        if not ctx_layer:
             return QgsProject.instance().crs()
         if self.cmb_crs.currentData() == "project":
             return self.canvas.mapSettings().destinationCrs()
-        return self.current_layer.crs()
+        return ctx_layer.crs()
 
     def _get_display_geometry(self, geom: QgsGeometry) -> QgsGeometry:
         display_geom = QgsGeometry(geom)
-        if self.current_layer and self.cmb_crs.currentData() == "project":
-            src_crs = self.current_layer.crs()
+        ctx_layer = self._get_active_context_layer()
+        if ctx_layer and self.cmb_crs.currentData() == "project":
+            src_crs = ctx_layer.crs()
             dst_crs = self.canvas.mapSettings().destinationCrs()
             if src_crs != dst_crs:
                 tr = QgsCoordinateTransform(src_crs, dst_crs, QgsProject.instance())
@@ -319,14 +394,12 @@ class GeometryInspectorDock(QDockWidget):
         dist = math.hypot(dx, dy)
         if dist == 0:
             return 0.0, None
-        # Геодезический дирекционный угол от направления на Север (ось Y вверх) по часовой стрелке: 0..360°
         angle = math.degrees(math.atan2(dx, dy))
         if angle < 0:
             angle += 360.0
         return dist, angle
 
     def _calc_turn_angle(self, p_prev: QgsPoint, p_curr: QgsPoint, p_next: QgsPoint):
-        # Вектор входящего сегмента (p_prev -> p_curr) и исходящего (p_curr -> p_next)
         v1x, v1y = p_curr.x() - p_prev.x(), p_curr.y() - p_prev.y()
         v2x, v2y = p_next.x() - p_curr.x(), p_next.y() - p_curr.y()
         len1 = math.hypot(v1x, v1y)
@@ -334,13 +407,10 @@ class GeometryInspectorDock(QDockWidget):
         if len1 == 0 or len2 == 0:
             return None
 
-        # Угол между векторами в точке вершины (0..180° — внутренний/геометрический угол излома)
         dot = (v1x * v2x + v1y * v2y) / (len1 * len2)
         dot = max(-1.0, min(1.0, dot))
         deflection = math.degrees(math.acos(dot))
-        # Угол между направлениями сторон в вершине (180° для прямой линии, 90° для прямого угла)
-        vertex_angle = 180.0 - deflection
-        return vertex_angle
+        return 180.0 - deflection
 
     def _format_dms(self, angle_deg: float) -> str:
         deg = int(angle_deg)
@@ -353,13 +423,16 @@ class GeometryInspectorDock(QDockWidget):
         if minutes >= 60:
             minutes = 0
             deg = (deg + 1) % 360
-        return f"{deg}°{minutes:02d}'{seconds:04.1f}""
+        return f"{deg}°{minutes:02d}'{seconds:04.1f}\""
 
     def refresh_from_selection(self):
         if not self.is_inspector_active:
             self.clear_highlights()
             return
 
+        self.inspect_mode = "selection"
+        self.picked_layer = None
+        self.picked_feature = None
         self.selected_features = []
         self.current_index = 0
 
@@ -410,7 +483,8 @@ class GeometryInspectorDock(QDockWidget):
         self.btn_export_geojson.setEnabled(False)
 
     def _render_current_feature(self):
-        if not self.is_inspector_active or not self.current_layer or not self.selected_features:
+        ctx_layer = self._get_active_context_layer()
+        if not self.is_inspector_active or not ctx_layer or not self.selected_features:
             return
 
         self.clear_highlights()
@@ -429,8 +503,11 @@ class GeometryInspectorDock(QDockWidget):
         feat = self.selected_features[self.current_index]
         self.current_feature = feat
 
-        nav_info = f" [{self.current_index + 1} из {total}]" if total > 1 else ""
-        self.lbl_header.setText(f"{self.current_layer.name()} | FID: {feat.id()}{nav_info}")
+        if self.inspect_mode == "picked":
+            self.lbl_header.setText(f"[Указан] {ctx_layer.name()} | FID: {feat.id()}")
+        else:
+            nav_info = f" [{self.current_index + 1} из {total}]" if total > 1 else ""
+            self.lbl_header.setText(f"{ctx_layer.name()} | FID: {feat.id()}{nav_info}")
 
         if not feat.hasGeometry() or feat.geometry().isEmpty():
             self.current_geom = None
@@ -469,6 +546,7 @@ class GeometryInspectorDock(QDockWidget):
         return math.isclose(p_first.x(), p_last.x(), abs_tol=1e-9) and math.isclose(p_first.y(), p_last.y(), abs_tol=1e-9)
 
     def _analyze_feature_geometry(self, feat, geom: QgsGeometry, build_tree: bool = False):
+        ctx_layer = self._get_active_context_layer()
         wkb_type = geom.wkbType()
         abs_geom = geom.constGet()
         has_z = QgsWkbTypes.hasZ(wkb_type)
@@ -481,8 +559,9 @@ class GeometryInspectorDock(QDockWidget):
 
         if build_tree:
             root_info = QTreeWidgetItem(self.tree, ["Общая информация", QgsWkbTypes.displayString(wkb_type)])
+            QTreeWidgetItem(root_info, ["Слой", ctx_layer.name() if ctx_layer else "—"])
             QTreeWidgetItem(root_info, ["Выбранная СК", f"{target_crs.authid()} ({target_crs.description()})"])
-            QTreeWidgetItem(root_info, ["СК слоя", self.current_layer.crs().authid()])
+            QTreeWidgetItem(root_info, ["СК слоя", ctx_layer.crs().authid() if ctx_layer else "—"])
             QTreeWidgetItem(root_info, ["Размерность", f"Z: {'Да' if has_z else 'Нет'}, M: {'Да' if has_m else 'Нет'}"])
             QTreeWidgetItem(root_info, ["Кривые / дуги", "Да (Curved)" if has_curves else "Нет (Линейная)"])
             QTreeWidgetItem(root_info, ["Валидность", "Валидна" if geom.isGeosValid() else "Невалидна (ошибка топологии)"])
@@ -551,12 +630,10 @@ class GeometryInspectorDock(QDockWidget):
                             dist_next, az_next = self._calc_segment_metrics(pt, next_pt)
                             seg_geom = QgsGeometry(QgsLineString([pt, next_pt]))
 
-                        # Вычисляем угол поворота в вершине (между входящим и исходящим отрезками)
                         turn_angle = None
                         if 0 < v_idx < len(pts_list) - 1:
                             turn_angle = self._calc_turn_angle(pts_list[v_idx - 1], pt, pts_list[v_idx + 1])
                         elif closed and v_idx == 0 and len(pts_list) >= 4:
-                            # Для первой/последней точки замкнутого контура берём предпоследнюю точку (до замыкающей) и вторую
                             turn_angle = self._calc_turn_angle(pts_list[-2], pt, pts_list[1])
                         elif closed and v_idx == len(pts_list) - 1 and len(pts_list) >= 4:
                             turn_angle = self._calc_turn_angle(pts_list[-2], pt, pts_list[1])
@@ -806,12 +883,13 @@ class GeometryInspectorDock(QDockWidget):
 
     def _on_tree_selection(self):
         self.clear_highlights()
+        ctx_layer = self._get_active_context_layer()
         if not self.is_inspector_active:
             return
 
         items = self.tree.selectedItems()
         prec = self.spin_precision.value()
-        if not items or not self.current_layer:
+        if not items or not ctx_layer:
             self.btn_copy_selected.setEnabled(False)
             self.lbl_selection_stats.setText(f"Выделено элементов: 0 | Сумма длин сегментов: {0:.{prec}f}")
             return
@@ -862,7 +940,7 @@ class GeometryInspectorDock(QDockWidget):
             f"Выделено элементов: {len(items)} | Сумма длин сегментов: {total_selected_length:.{prec}f}"
         )
 
-    def _format_points(self, points, sep="	"):
+    def _format_points(self, points, sep="\t"):
         if not points or not self.current_geom:
             return ""
         has_z = QgsWkbTypes.hasZ(self.current_geom.wkbType())
@@ -877,8 +955,7 @@ class GeometryInspectorDock(QDockWidget):
             if has_m and not math.isnan(pt.m()):
                 coords.append(f"{pt.m():.{prec}f}")
             lines.append(sep.join(coords))
-        return "
-".join(lines)
+        return "\n".join(lines)
 
     def copy_selected_item(self):
         if not self.is_inspector_active:
@@ -897,13 +974,12 @@ class GeometryInspectorDock(QDockWidget):
             else:
                 cols = [item.text(c) for c in range(self.tree.columnCount()) if item.text(c) and item.text(c) != "—"]
                 if cols:
-                    fallback_lines.append("	".join(cols))
+                    fallback_lines.append("\t".join(cols))
 
         if collected_points:
-            text = self._format_points(collected_points, sep="	")
+            text = self._format_points(collected_points, sep="\t")
         else:
-            text = "
-".join(fallback_lines)
+            text = "\n".join(fallback_lines)
 
         if text:
             QApplication.clipboard().setText(text)
@@ -912,7 +988,7 @@ class GeometryInspectorDock(QDockWidget):
     def copy_all_coordinates(self):
         if not self.is_inspector_active:
             return
-        text = self._format_points(self.all_vertices, sep="	")
+        text = self._format_points(self.all_vertices, sep="\t")
         if text:
             QApplication.clipboard().setText(text)
             self.iface.messageBar().pushInfo(
@@ -944,14 +1020,15 @@ class GeometryInspectorDock(QDockWidget):
         return []
 
     def export_to_csv(self):
+        ctx_layer = self._get_active_context_layer()
         features_to_export = self._collect_export_features()
-        if not features_to_export:
+        if not features_to_export or not ctx_layer:
             return
 
         if len(features_to_export) == 1:
-            default_name = f"{self.current_layer.name()}_fid_{features_to_export[0].id()}.csv"
+            default_name = f"{ctx_layer.name()}_fid_{features_to_export[0].id()}.csv"
         else:
-            default_name = f"{self.current_layer.name()}_selected_{len(features_to_export)}.csv"
+            default_name = f"{ctx_layer.name()}_selected_{len(features_to_export)}.csv"
 
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -990,14 +1067,15 @@ class GeometryInspectorDock(QDockWidget):
             self.iface.messageBar().pushCritical("Инспектор геометрии", f"Ошибка сохранения CSV: {e}")
 
     def export_to_geojson(self):
+        ctx_layer = self._get_active_context_layer()
         features_to_export = self._collect_export_features()
-        if not features_to_export:
+        if not features_to_export or not ctx_layer:
             return
 
         if len(features_to_export) == 1:
-            default_name = f"{self.current_layer.name()}_fid_{features_to_export[0].id()}.geojson"
+            default_name = f"{ctx_layer.name()}_fid_{features_to_export[0].id()}.geojson"
         else:
-            default_name = f"{self.current_layer.name()}_selected_{len(features_to_export)}.geojson"
+            default_name = f"{ctx_layer.name()}_selected_{len(features_to_export)}.geojson"
 
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -1045,7 +1123,7 @@ class GeometryInspectorDock(QDockWidget):
                 "type": "Feature",
                 "id": feat.id(),
                 "properties": {
-                    "layer": self.current_layer.name(),
+                    "layer": ctx_layer.name(),
                     "fid": feat.id(),
                     "wkb_type": QgsWkbTypes.displayString(disp_geom.wkbType()),
                     "arcs": arcs_summary,
@@ -1089,13 +1167,13 @@ class GeometryInspectorDock(QDockWidget):
                 collected_points.extend(d["points"])
 
         if collected_points:
-            act_tab = menu.addAction("Копировать координаты (X\tY... для Excel) [Ctrl+C]")
+            act_tab = menu.addAction("Копировать координаты (X\\tY... для Excel) [Ctrl+C]")
             act_comma = menu.addAction("Копировать координаты (X, Y...)")
             act_wkt_pts = menu.addAction("Копировать как WKT-список")
 
             action = menu.exec_(self.tree.viewport().mapToGlobal(pos))
             if action == act_tab:
-                QApplication.clipboard().setText(self._format_points(collected_points, sep="	"))
+                QApplication.clipboard().setText(self._format_points(collected_points, sep="\t"))
                 self.iface.messageBar().pushInfo("Инспектор геометрии", "Координаты скопированы (TSV)")
             elif action == act_comma:
                 QApplication.clipboard().setText(self._format_points(collected_points, sep=", "))
@@ -1110,10 +1188,11 @@ class GeometryInspectorDock(QDockWidget):
                 self.copy_selected_item()
 
     def zoom_to_feature(self):
+        ctx_layer = self._get_active_context_layer()
         if not self.is_inspector_active:
             return
-        if self.current_feature and self.current_layer:
-            self.canvas.zoomToFeatureIds(self.current_layer, [self.current_feature.id()])
+        if self.current_feature and ctx_layer:
+            self.canvas.zoomToFeatureIds(ctx_layer, [self.current_feature.id()])
 
     def clear_highlights(self):
         self.vertex_marker.reset(QgsWkbTypes.PointGeometry)
@@ -1122,5 +1201,7 @@ class GeometryInspectorDock(QDockWidget):
 
     def cleanup(self):
         self.is_inspector_active = False
+        if self.btn_pick_tool.isChecked():
+            self.btn_pick_tool.setChecked(False)
         self._disconnect_signals()
         self.clear_highlights()
