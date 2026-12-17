@@ -3,7 +3,6 @@ from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 from .inspector_dock import GeometryInspectorDock
 
-
 class GeomediaInspectorPlugin:
     def __init__(self, iface):
         self.iface = iface
