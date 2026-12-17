@@ -2,12 +2,12 @@ import csv
 import json
 import math
 from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QColor, QFont, QKeySequence
+from qgis.PyQt.QtGui import QColor, QFont, QKeySequence, QCursor
 from qgis.PyQt.QtWidgets import (
     QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QPushButton,
     QTextEdit, QTabWidget, QApplication, QMenu, QComboBox,
-    QSpinBox, QShortcut, QFileDialog
+    QSpinBox, QShortcut, QFileDialog, QAbstractItemView
 )
 from qgis.core import (
     QgsWkbTypes, QgsVectorLayer, QgsGeometry, QgsPoint, QgsPointXY,
@@ -31,14 +31,21 @@ class GeometryInspectorDock(QDockWidget):
         self.all_vertices = []
         self.export_rows = []
 
+        # Подсветка выбранной вершины (красный круг)
         self.vertex_marker = QgsRubberBand(self.canvas, QgsWkbTypes.PointGeometry)
-        self.vertex_marker.setColor(QColor(255, 0, 0, 220))
+        self.vertex_marker.setColor(QColor(255, 0, 0, 230))
         self.vertex_marker.setIcon(QgsRubberBand.ICON_CIRCLE)
         self.vertex_marker.setIconSize(12)
 
+        # Подсветка контура / части / группы (голубая линия)
         self.part_highlight = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
         self.part_highlight.setColor(QColor(0, 170, 255, 200))
         self.part_highlight.setWidth(3)
+
+        # Подсветка исходящего сегмента от выбранной вершины (оранжево-красная линия)
+        self.segment_highlight = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
+        self.segment_highlight.setColor(QColor(255, 110, 0, 240))
+        self.segment_highlight.setWidth(4)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -106,12 +113,13 @@ class GeometryInspectorDock(QDockWidget):
         tree_layout.setContentsMargins(2, 2, 2, 2)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
+        self.tree.setColumnCount(8)
         self.tree.setHeaderLabels([
-            "Элемент / Вершина", "X / Значение", "Y", "Z", "M", "Длина сегм.", "Дир. угол"
+            "Элемент / Вершина", "X / Значение", "Y", "Z", "M", "Длина сегм.", "Дир. угол", "Угол пов."
         ])
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(1, QHeaderView.Interactive)
         self.tree.header().setSectionResizeMode(2, QHeaderView.Interactive)
@@ -119,10 +127,16 @@ class GeometryInspectorDock(QDockWidget):
         self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.tree.header().setSectionResizeMode(7, QHeaderView.ResizeToContents)
         self.tree.itemSelectionChanged.connect(self._on_tree_selection)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         tree_layout.addWidget(self.tree)
+
+        # Информационная строка по выделенным сегментам/вершинам
+        self.lbl_selection_stats = QLabel("Выделено элементов: 0 | Сумма длин сегментов: 0")
+        self.lbl_selection_stats.setStyleSheet("color: #333; padding: 2px 4px; background: #f2f4f7; border-radius: 3px;")
+        tree_layout.addWidget(self.lbl_selection_stats)
 
         # Панель копирования
         copy_bar = QHBoxLayout()
@@ -138,7 +152,7 @@ class GeometryInspectorDock(QDockWidget):
         copy_bar.addWidget(self.btn_copy_all)
         tree_layout.addLayout(copy_bar)
 
-        # Панель экспорта (текущий или все выделенные)
+        # Панель экспорта
         export_bar = QHBoxLayout()
         self.btn_export_csv = QPushButton("Экспорт в CSV...")
         self.btn_export_csv.setEnabled(False)
@@ -305,11 +319,28 @@ class GeometryInspectorDock(QDockWidget):
         dist = math.hypot(dx, dy)
         if dist == 0:
             return 0.0, None
-        # Геодезический дирекционный угол / азимут от направления на Север (ось Y вверх) по часовой стрелке: 0..360°
+        # Геодезический дирекционный угол от направления на Север (ось Y вверх) по часовой стрелке: 0..360°
         angle = math.degrees(math.atan2(dx, dy))
         if angle < 0:
             angle += 360.0
         return dist, angle
+
+    def _calc_turn_angle(self, p_prev: QgsPoint, p_curr: QgsPoint, p_next: QgsPoint):
+        # Вектор входящего сегмента (p_prev -> p_curr) и исходящего (p_curr -> p_next)
+        v1x, v1y = p_curr.x() - p_prev.x(), p_curr.y() - p_prev.y()
+        v2x, v2y = p_next.x() - p_curr.x(), p_next.y() - p_curr.y()
+        len1 = math.hypot(v1x, v1y)
+        len2 = math.hypot(v2x, v2y)
+        if len1 == 0 or len2 == 0:
+            return None
+
+        # Угол между векторами в точке вершины (0..180° — внутренний/геометрический угол излома)
+        dot = (v1x * v2x + v1y * v2y) / (len1 * len2)
+        dot = max(-1.0, min(1.0, dot))
+        deflection = math.degrees(math.acos(dot))
+        # Угол между направлениями сторон в вершине (180° для прямой линии, 90° для прямого угла)
+        vertex_angle = 180.0 - deflection
+        return vertex_angle
 
     def _format_dms(self, angle_deg: float) -> str:
         deg = int(angle_deg)
@@ -368,6 +399,7 @@ class GeometryInspectorDock(QDockWidget):
         self.current_feature = None
         self.current_geom = None
         self.lbl_header.setText(message)
+        self.lbl_selection_stats.setText("Выделено элементов: 0 | Сумма длин сегментов: 0")
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
         self.btn_zoom.setEnabled(False)
@@ -386,6 +418,9 @@ class GeometryInspectorDock(QDockWidget):
         self.txt_wkt.clear()
         self.all_vertices.clear()
         self.export_rows.clear()
+
+        prec = self.spin_precision.value()
+        self.lbl_selection_stats.setText(f"Выделено элементов: 0 | Сумма длин сегментов: {0:.{prec}f}")
 
         total = len(self.selected_features)
         self.btn_prev.setEnabled(total > 1)
@@ -412,7 +447,6 @@ class GeometryInspectorDock(QDockWidget):
         display_geom = self._get_display_geometry(raw_geom)
         self.current_geom = display_geom
 
-        prec = self.spin_precision.value()
         self.btn_zoom.setEnabled(True)
         self.btn_copy_all.setEnabled(True)
         self.btn_copy_wkt.setEnabled(True)
@@ -422,11 +456,17 @@ class GeometryInspectorDock(QDockWidget):
 
         self.export_rows = self._analyze_feature_geometry(feat, display_geom, build_tree=True)
 
-        # Подсвечиваем только текущий просматриваемый объект (и только пока окно открыто)
         map_geom = self._to_map_geometry(display_geom)
         linear_geom = map_geom.convertToType(QgsWkbTypes.LineGeometry, False)
         if linear_geom and not linear_geom.isEmpty():
             self.part_highlight.setToGeometry(linear_geom, None)
+
+    def _is_closed_ring(self, pts_list) -> bool:
+        if len(pts_list) < 4:
+            return False
+        p_first = pts_list[0]
+        p_last = pts_list[-1]
+        return math.isclose(p_first.x(), p_last.x(), abs_tol=1e-9) and math.isclose(p_first.y(), p_last.y(), abs_tol=1e-9)
 
     def _analyze_feature_geometry(self, feat, geom: QgsGeometry, build_tree: bool = False):
         wkb_type = geom.wkbType()
@@ -499,17 +539,35 @@ class GeometryInspectorDock(QDockWidget):
                     ring_verts.extend(sub_verts)
                 else:
                     pts_list = [abs_geom.vertexAt(QgsVertexId(p_idx, r_idx, v_idx)) for v_idx in range(v_count)]
+                    closed = self._is_closed_ring(pts_list)
+
                     for v_idx, pt in enumerate(pts_list):
                         ring_verts.append(pt)
                         dist_next, az_next = (None, None)
+                        seg_geom = None
+
                         if v_idx + 1 < len(pts_list):
-                            dist_next, az_next = self._calc_segment_metrics(pt, pts_list[v_idx + 1])
+                            next_pt = pts_list[v_idx + 1]
+                            dist_next, az_next = self._calc_segment_metrics(pt, next_pt)
+                            seg_geom = QgsGeometry(QgsLineString([pt, next_pt]))
+
+                        # Вычисляем угол поворота в вершине (между входящим и исходящим отрезками)
+                        turn_angle = None
+                        if 0 < v_idx < len(pts_list) - 1:
+                            turn_angle = self._calc_turn_angle(pts_list[v_idx - 1], pt, pts_list[v_idx + 1])
+                        elif closed and v_idx == 0 and len(pts_list) >= 4:
+                            # Для первой/последней точки замкнутого контура берём предпоследнюю точку (до замыкающей) и вторую
+                            turn_angle = self._calc_turn_angle(pts_list[-2], pt, pts_list[1])
+                        elif closed and v_idx == len(pts_list) - 1 and len(pts_list) >= 4:
+                            turn_angle = self._calc_turn_angle(pts_list[-2], pt, pts_list[1])
 
                         self._record_vertex(
                             feat, ring_item, f"Вершина #{v_idx + 1}", pt, has_z, has_m, prec,
                             rows_collector, part_num=p_idx + 1, ring_name=ring_label,
                             seg_type="LineString", seg_num=1, v_num=v_idx + 1,
-                            dist_to_next=dist_next, azimuth_to_next=az_next, build_tree=build_tree
+                            dist_to_next=dist_next, azimuth_to_next=az_next,
+                            turn_angle=turn_angle, outgoing_seg_geom=seg_geom,
+                            build_tree=build_tree
                         )
 
                 part_verts.extend(ring_verts)
@@ -517,24 +575,29 @@ class GeometryInspectorDock(QDockWidget):
 
                 if build_tree and ring_item:
                     ring_highlight_geom = QgsGeometry(ring_curve.clone()) if ring_curve else None
+                    ring_length = ring_highlight_geom.length() if ring_highlight_geom else 0.0
                     ring_item.setData(0, Qt.UserRole, {
                         "type": "group",
                         "points": ring_verts,
-                        "highlight_geom": ring_highlight_geom
+                        "highlight_geom": ring_highlight_geom,
+                        "seg_length": ring_length
                     })
 
             if build_tree and part_item:
+                part_length = part_geom.length() if part_geom else 0.0
                 part_item.setData(0, Qt.UserRole, {
                     "type": "group",
                     "points": part_verts,
-                    "highlight_geom": part_geom
+                    "highlight_geom": part_geom,
+                    "seg_length": part_length
                 })
 
         if build_tree:
             struct_root.setData(0, Qt.UserRole, {
                 "type": "group",
                 "points": all_verts,
-                "highlight_geom": geom
+                "highlight_geom": geom,
+                "seg_length": geom.length()
             })
             self.all_vertices = all_verts
 
@@ -595,7 +658,7 @@ class GeometryInspectorDock(QDockWidget):
                         QTreeWidgetItem(arc_item, ["Центр дуги", f"{cx:.{prec}f}", f"{cy:.{prec}f}"])
                         QTreeWidgetItem(
                             arc_item,
-                            ["Длина дуги / Хорда", f"{arc_len:.{prec}f}", f"Хорда: {chord_len:.{prec}f}", "", "", "", self._format_dms(chord_az) if chord_az is not None else "—"]
+                            ["Длина дуги / Хорда", f"{arc_len:.{prec}f}", f"Хорда: {chord_len:.{prec}f}", "", "", f"{arc_len:.{prec}f}", self._format_dms(chord_az) if chord_az is not None else "—", "—"]
                         )
                     else:
                         QTreeWidgetItem(arc_item, ["Параметры дуги", "Вырожденная (точки на одной прямой)"])
@@ -611,7 +674,8 @@ class GeometryInspectorDock(QDockWidget):
                     feat, arc_item, "Начальная точка", p1, has_z, has_m, prec, rows_collector,
                     part_num=part_num, ring_name=ring_label, seg_type="CircularString",
                     seg_num=seg_num, v_num=a_idx * 2 + 1, arc_meta=arc_meta,
-                    dist_to_next=arc_len, azimuth_to_next=chord_az, build_tree=build_tree
+                    dist_to_next=arc_len, azimuth_to_next=chord_az,
+                    outgoing_seg_geom=arc_sub_geom, build_tree=build_tree
                 )
                 self._record_vertex(
                     feat, arc_item, "Промежуточная точка (на дуге)", p2, has_z, has_m, prec, rows_collector,
@@ -630,7 +694,8 @@ class GeometryInspectorDock(QDockWidget):
                     arc_item.setData(0, Qt.UserRole, {
                         "type": "group",
                         "points": [p1, p2, p3],
-                        "highlight_geom": arc_sub_geom
+                        "highlight_geom": arc_sub_geom,
+                        "seg_length": arc_len
                     })
 
             for i in range(num_pts):
@@ -640,7 +705,8 @@ class GeometryInspectorDock(QDockWidget):
                 seg_item.setData(0, Qt.UserRole, {
                     "type": "group",
                     "points": verts,
-                    "highlight_geom": seg_geom
+                    "highlight_geom": seg_geom,
+                    "seg_length": seg_geom.length()
                 })
         else:
             num_pts = curve.numPoints()
@@ -653,21 +719,28 @@ class GeometryInspectorDock(QDockWidget):
             for i, pt in enumerate(pts_list):
                 verts.append(pt)
                 dist_next, az_next = (None, None)
+                out_geom = None
                 if i + 1 < len(pts_list):
                     dist_next, az_next = self._calc_segment_metrics(pt, pts_list[i + 1])
+                    out_geom = QgsGeometry(QgsLineString([pt, pts_list[i + 1]]))
+
+                turn_angle = None
+                if 0 < i < len(pts_list) - 1:
+                    turn_angle = self._calc_turn_angle(pts_list[i - 1], pt, pts_list[i + 1])
 
                 self._record_vertex(
                     feat, seg_item, f"Вершина #{i + 1}", pt, has_z, has_m, prec, rows_collector,
                     part_num=part_num, ring_name=ring_label, seg_type="LineString",
                     seg_num=seg_num, v_num=i + 1, dist_to_next=dist_next, azimuth_to_next=az_next,
-                    build_tree=build_tree
+                    turn_angle=turn_angle, outgoing_seg_geom=out_geom, build_tree=build_tree
                 )
 
             if build_tree and seg_item:
                 seg_item.setData(0, Qt.UserRole, {
                     "type": "group",
                     "points": verts,
-                    "highlight_geom": seg_geom
+                    "highlight_geom": seg_geom,
+                    "seg_length": seg_geom.length()
                 })
 
         return verts
@@ -675,7 +748,8 @@ class GeometryInspectorDock(QDockWidget):
     def _record_vertex(
         self, feat, parent_item, label, pt: QgsPoint, has_z, has_m, prec, rows_collector,
         part_num=1, ring_name="", seg_type="LineString", seg_num=1, v_num=1,
-        arc_meta=None, dist_to_next=None, azimuth_to_next=None, build_tree=True
+        arc_meta=None, dist_to_next=None, azimuth_to_next=None,
+        turn_angle=None, outgoing_seg_geom=None, build_tree=True
     ):
         x_val = round(pt.x(), prec)
         y_val = round(pt.y(), prec)
@@ -684,6 +758,8 @@ class GeometryInspectorDock(QDockWidget):
         dist_val = round(dist_to_next, prec) if dist_to_next is not None else None
         az_val = round(azimuth_to_next, 4) if azimuth_to_next is not None else None
         az_dms_str = self._format_dms(azimuth_to_next) if azimuth_to_next is not None else "—"
+        turn_val = round(turn_angle, 4) if turn_angle is not None else None
+        turn_dms_str = self._format_dms(turn_angle) if turn_angle is not None else "—"
 
         if build_tree and parent_item is not None:
             x_str = f"{pt.x():.{prec}f}"
@@ -692,8 +768,16 @@ class GeometryInspectorDock(QDockWidget):
             m_str = f"{pt.m():.{prec}f}" if m_val is not None else "—"
             dist_str = f"{dist_to_next:.{prec}f}" if dist_to_next is not None else "—"
 
-            v_item = QTreeWidgetItem(parent_item, [label, x_str, y_str, z_str, m_str, dist_str, az_dms_str])
-            v_item.setData(0, Qt.UserRole, {"type": "vertex", "points": [pt]})
+            v_item = QTreeWidgetItem(
+                parent_item,
+                [label, x_str, y_str, z_str, m_str, dist_str, az_dms_str, turn_dms_str]
+            )
+            v_item.setData(0, Qt.UserRole, {
+                "type": "vertex",
+                "points": [pt],
+                "outgoing_seg_geom": outgoing_seg_geom,
+                "seg_length": dist_to_next if dist_to_next is not None else 0.0
+            })
 
         row_record = {
             "fid": feat.id() if feat else None,
@@ -711,6 +795,8 @@ class GeometryInspectorDock(QDockWidget):
             "segment_length": dist_val,
             "azimuth_deg": az_val,
             "azimuth_dms": az_dms_str if azimuth_to_next is not None else None,
+            "vertex_angle_deg": turn_val,
+            "vertex_angle_dms": turn_dms_str if turn_angle is not None else None,
             "arc_radius": arc_meta["arc_radius"] if arc_meta else None,
             "arc_center_x": arc_meta["arc_center_x"] if arc_meta else None,
             "arc_center_y": arc_meta["arc_center_y"] if arc_meta else None,
@@ -724,32 +810,57 @@ class GeometryInspectorDock(QDockWidget):
             return
 
         items = self.tree.selectedItems()
+        prec = self.spin_precision.value()
         if not items or not self.current_layer:
             self.btn_copy_selected.setEnabled(False)
+            self.lbl_selection_stats.setText(f"Выделено элементов: 0 | Сумма длин сегментов: {0:.{prec}f}")
             return
 
-        item = items[0]
-        data = item.data(0, Qt.UserRole)
         self.btn_copy_selected.setEnabled(True)
 
-        if not data:
-            return
+        total_selected_length = 0.0
+        group_geoms = []
+        seg_geoms = []
 
-        pts = data.get("points", [])
-        h_geom = data.get("highlight_geom")
+        for item in items:
+            data = item.data(0, Qt.UserRole)
+            if not data:
+                continue
 
-        if data.get("type") == "vertex" and pts:
-            map_pt = self._to_map_point(pts[0])
-            self.vertex_marker.addPoint(map_pt)
-        elif data.get("type") == "group":
-            if h_geom and not h_geom.isEmpty():
-                map_geom = self._to_map_geometry(h_geom)
-                linear_geom = map_geom.convertToType(QgsWkbTypes.LineGeometry, False)
-                if linear_geom and not linear_geom.isEmpty():
-                    self.part_highlight.setToGeometry(linear_geom, None)
-            elif len(pts) > 1:
-                line_pts = [self._to_map_point(pt) for pt in pts]
-                self.part_highlight.setToGeometry(QgsGeometry.fromPolylineXY(line_pts), None)
+            total_selected_length += float(data.get("seg_length", 0.0))
+            pts = data.get("points", [])
+
+            if data.get("type") == "vertex" and pts:
+                map_pt = self._to_map_point(pts[0])
+                self.vertex_marker.addPoint(map_pt)
+
+                out_seg = data.get("outgoing_seg_geom")
+                if out_seg and not out_seg.isEmpty():
+                    map_seg = self._to_map_geometry(out_seg).convertToType(QgsWkbTypes.LineGeometry, False)
+                    if map_seg and not map_seg.isEmpty():
+                        seg_geoms.append(map_seg)
+
+            elif data.get("type") == "group":
+                h_geom = data.get("highlight_geom")
+                if h_geom and not h_geom.isEmpty():
+                    map_geom = self._to_map_geometry(h_geom).convertToType(QgsWkbTypes.LineGeometry, False)
+                    if map_geom and not map_geom.isEmpty():
+                        group_geoms.append(map_geom)
+                elif len(pts) > 1:
+                    line_pts = [self._to_map_point(pt) for pt in pts]
+                    group_geoms.append(QgsGeometry.fromPolylineXY(line_pts))
+
+        if group_geoms:
+            combined_group = QgsGeometry.collectGeometry(group_geoms)
+            self.part_highlight.setToGeometry(combined_group, None)
+
+        if seg_geoms:
+            combined_segs = QgsGeometry.collectGeometry(seg_geoms)
+            self.segment_highlight.setToGeometry(combined_segs, None)
+
+        self.lbl_selection_stats.setText(
+            f"Выделено элементов: {len(items)} | Сумма длин сегментов: {total_selected_length:.{prec}f}"
+        )
 
     def _format_points(self, points, sep="	"):
         if not points or not self.current_geom:
@@ -775,14 +886,24 @@ class GeometryInspectorDock(QDockWidget):
         items = self.tree.selectedItems()
         if not items:
             return
-        item = items[0]
-        data = item.data(0, Qt.UserRole)
 
-        if data and data.get("points"):
-            text = self._format_points(data["points"], sep="	")
+        collected_points = []
+        fallback_lines = []
+
+        for item in items:
+            data = item.data(0, Qt.UserRole)
+            if data and data.get("points"):
+                collected_points.extend(data["points"])
+            else:
+                cols = [item.text(c) for c in range(self.tree.columnCount()) if item.text(c) and item.text(c) != "—"]
+                if cols:
+                    fallback_lines.append("	".join(cols))
+
+        if collected_points:
+            text = self._format_points(collected_points, sep="	")
         else:
-            cols = [item.text(c) for c in range(self.tree.columnCount()) if item.text(c) and item.text(c) != "—"]
-            text = "	".join(cols)
+            text = "
+".join(fallback_lines)
 
         if text:
             QApplication.clipboard().setText(text)
@@ -815,8 +936,6 @@ class GeometryInspectorDock(QDockWidget):
         act_current = menu.addAction(f"Только текущий объект (FID: {self.current_feature.id()})")
         act_all = menu.addAction(f"Все выделенные объекты ({len(self.selected_features)} шт.)")
 
-        # Показываем выбор области экспорта в позиции курсора
-        from qgis.PyQt.QtGui import QCursor
         chosen = menu.exec_(QCursor.pos())
         if chosen == act_current:
             return [self.current_feature]
@@ -853,6 +972,7 @@ class GeometryInspectorDock(QDockWidget):
             "fid", "crs", "part", "ring", "segment", "segment_type",
             "vertex_index", "role", "x", "y", "z", "m",
             "segment_length", "azimuth_deg", "azimuth_dms",
+            "vertex_angle_deg", "vertex_angle_dms",
             "arc_radius", "arc_center_x", "arc_center_y", "arc_length"
         ]
 
@@ -954,28 +1074,34 @@ class GeometryInspectorDock(QDockWidget):
             self.iface.messageBar().pushCritical("Инспектор геометрии", f"Ошибка сохранения GeoJSON: {e}")
 
     def _on_context_menu(self, pos):
-        item = self.tree.itemAt(pos)
-        if not item:
-            return
+        items = self.tree.selectedItems()
+        if not items:
+            item = self.tree.itemAt(pos)
+            if not item:
+                return
+            items = [item]
 
         menu = QMenu(self)
-        data = item.data(0, Qt.UserRole)
+        collected_points = []
+        for it in items:
+            d = it.data(0, Qt.UserRole)
+            if d and d.get("points"):
+                collected_points.extend(d["points"])
 
-        if data and data.get("points"):
-            pts = data["points"]
+        if collected_points:
             act_tab = menu.addAction("Копировать координаты (X\tY... для Excel) [Ctrl+C]")
             act_comma = menu.addAction("Копировать координаты (X, Y...)")
             act_wkt_pts = menu.addAction("Копировать как WKT-список")
 
             action = menu.exec_(self.tree.viewport().mapToGlobal(pos))
             if action == act_tab:
-                QApplication.clipboard().setText(self._format_points(pts, sep="	"))
+                QApplication.clipboard().setText(self._format_points(collected_points, sep="	"))
                 self.iface.messageBar().pushInfo("Инспектор геометрии", "Координаты скопированы (TSV)")
             elif action == act_comma:
-                QApplication.clipboard().setText(self._format_points(pts, sep=", "))
+                QApplication.clipboard().setText(self._format_points(collected_points, sep=", "))
                 self.iface.messageBar().pushInfo("Инспектор геометрии", "Координаты скопированы (через запятую)")
             elif action == act_wkt_pts:
-                QApplication.clipboard().setText(", ".join(self._format_points(pts, sep=" ").splitlines()))
+                QApplication.clipboard().setText(", ".join(self._format_points(collected_points, sep=" ").splitlines()))
                 self.iface.messageBar().pushInfo("Инспектор геометрии", "Координаты скопированы в формате WKT")
         else:
             act_copy = menu.addAction("Копировать значение [Ctrl+C]")
@@ -992,6 +1118,7 @@ class GeometryInspectorDock(QDockWidget):
     def clear_highlights(self):
         self.vertex_marker.reset(QgsWkbTypes.PointGeometry)
         self.part_highlight.reset(QgsWkbTypes.LineGeometry)
+        self.segment_highlight.reset(QgsWkbTypes.LineGeometry)
 
     def cleanup(self):
         self.is_inspector_active = False
