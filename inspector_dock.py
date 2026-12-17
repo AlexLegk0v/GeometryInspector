@@ -1,23 +1,35 @@
-    def _make_group_item(self, parent, texts):
-        item = QTreeWidgetItem(parent, texts)
-        font = item.font(0)
-        font.setBold(True)
-        item.setFont(0, font)
-        return item
+        self.tree = QTreeWidget()
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.itemSelectionChanged.connect(self._on_tree_selection)
+        self.tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
 
+    def _on_tree_item_double_clicked(self, item, column):
+        if not self.is_inspector_active or not item:
+            return
+        data = item.data(0, Qt.UserRole)
+        if not data:
+            return
 
-struct_root = self._make_group_item(self.tree, ["Вся геометрия", f"Частей: {abs_geom.partCount()}"])
-
-part_item = self._make_group_item(struct_root, [f"Часть #{p_idx + 1}", f"Контуров: {ring_count}"]) if build_ui else None
-
-ring_item = self._make_group_item(part_item, [ring_label, f"Вершин: {v_count}"]) if build_ui else None
-
-arc_item = seg_item if arc_count == 1 else self._make_group_item(seg_item, [f"Дуга #{a_idx + 1}", detail_txt])
-
-seg_item = self._make_group_item(parent_item, [title, f"Дуг: {arc_count}, Вершин: {num_pts}"]) if build_ui else None
-arc_item = seg_item if arc_count == 1 else self._make_group_item(seg_item, [f"Дуга #{a_idx + 1}", detail_txt])
-
-            seg_item = self._make_group_item(
-                parent_item,
-                [f"Сегмент #{seg_num}: Линия", f"L={seg_geom.length():.{prec}f}, Вершин: {num_pts}"]
-            ) if build_ui else None
+        if data.get("type") == "vertex":
+            pts = data.get("points", [])
+            if pts:
+                map_pt = self._to_map_point(pts[0])
+                self.canvas.setCenter(map_pt)
+                if self.canvas.scale() > 500:
+                    self.canvas.zoomScale(500)
+                else:
+                    self.canvas.zoomByFactor(0.5)
+                self.canvas.refresh()
+        elif data.get("type") == "group":
+            h_geom = data.get("highlight_geom")
+            if h_geom and not h_geom.isEmpty():
+                map_geom = self._to_map_geometry(h_geom)
+                rect = map_geom.boundingBox()
+                if not rect.isEmpty():
+                    rect.scale(1.2)
+                    self.canvas.setExtent(rect)
+                    self.canvas.refresh()
