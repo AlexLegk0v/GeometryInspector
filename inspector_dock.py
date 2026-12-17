@@ -14,6 +14,9 @@ ring_item = self._make_group_item(part_item, [ring_label, f"Вершин: {v_cou
 
 arc_item = seg_item if arc_count == 1 else self._make_group_item(seg_item, [f"Дуга #{a_idx + 1}", detail_txt])
 
+seg_item = self._make_group_item(parent_item, [title, f"Дуг: {arc_count}, Вершин: {num_pts}"]) if build_ui else None
+arc_item = seg_item if arc_count == 1 else self._make_group_item(seg_item, [f"Дуга #{a_idx + 1}", detail_txt])
+
             seg_item = self._make_group_item(
                 parent_item,
                 [f"Сегмент #{seg_num}: Линия", f"L={seg_geom.length():.{prec}f}, Вершин: {num_pts}"]
