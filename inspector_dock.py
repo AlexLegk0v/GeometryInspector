@@ -1,83 +1,68 @@
-        # 3. Контрастная подсветка выбранного объекта со вкладки «Связи»
-        self.topo_sel_poly_hl = QgsRubberBand(self.canvas, QgsWkbTypes.PolygonGeometry)
-        self.topo_sel_poly_hl.setColor(QColor(220, 0, 180, 60))
-        self.topo_sel_poly_hl.setStrokeColor(QColor(220, 0, 180, 240))
-        self.topo_sel_poly_hl.setWidth(4)
+        self.chk_topo = QCheckBox("Связи")
+        self.chk_topo.setChecked(False)
+        self.chk_topo.setToolTip("Искать и подсвечивать топологически связанные объекты в пределах допуска")
+        self.chk_topo.toggled.connect(self._on_topo_toggled)
+        settings_bar.addWidget(self.chk_topo)
 
-        self.topo_sel_line_hl = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
-        self.topo_sel_line_hl.setColor(QColor(220, 0, 180, 240))
-        self.topo_sel_line_hl.setWidth(4)
+        settings_bar.addWidget(QLabel("Допуск:"))
+        self.spin_tolerance = QDoubleSpinBox()
+        self.spin_tolerance.setRange(0.0, 10000.0)
+        self.spin_tolerance.setDecimals(4)
+        self.spin_tolerance.setSingleStep(0.01)
+        self.spin_tolerance.setValue(0.01)
+        self.spin_tolerance.setEnabled(False)
+        self.spin_tolerance.setToolTip("Допуск поиска топологических связей в единицах карты")
+        self.spin_tolerance.valueChanged.connect(self._on_tree_selection)
+        settings_bar.addWidget(self.spin_tolerance)
 
-        self.topo_sel_point_hl = QgsRubberBand(self.canvas, QgsWkbTypes.PointGeometry)
-        self.topo_sel_point_hl.setColor(QColor(220, 0, 180, 250))
-        self.topo_sel_point_hl.setIcon(QgsRubberBand.ICON_DIAMOND)
-        self.topo_sel_point_hl.setIconSize(13)
+
+
+
+    def _on_topo_toggled(self, checked: bool):
+        self.spin_tolerance.setEnabled(checked)
+        self.tabs.setTabVisible(1, checked)
+        if not checked and self.tabs.currentIndex() == 1:
+            self.tabs.setCurrentIndex(0)
+        self._on_tree_selection()
+
+    
+
+
+    def _highlight_connected_features(self, map_pts) -> int:
+        if not self.chk_topo.isChecked():
+            return 0
+        tol = self.spin_tolerance.value()
+        if tol <= 0:
+            return 0
 
 
 
 
+        self.tab_topo = QWidget()
+        topo_layout = QVBoxLayout(self.tab_topo)
+        topo_layout.setContentsMargins(2, 2, 2, 2)
 
+        self.topo_tree = QTreeWidget()
+        self.topo_tree.setColumnCount(4)
+        self.topo_tree.setHeaderLabels(["Слой / Объект", "FID", "Тип геометрии", "Расстояние"])
+        self.topo_tree.setAlternatingRowColors(True)
+        self.topo_tree.setUniformRowHeights(True)
+        self.topo_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.topo_tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.topo_tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.topo_tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.topo_tree.itemSelectionChanged.connect(self._on_topo_selection_changed)
+        self.topo_tree.itemDoubleClicked.connect(self._on_topo_item_double_clicked)
+        self.topo_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.topo_tree.customContextMenuRequested.connect(self._on_topo_context_menu)
+        topo_layout.addWidget(self.topo_tree)
+
+        self.lbl_topo_hint = QLabel("Выберите вершину на первой вкладке для поиска смежных объектов (двойной клик — перейти)")
+        self.lbl_topo_hint.setStyleSheet("color: #555; font-size: 11px;")
+        topo_layout.addWidget(self.lbl_topo_hint)
+
+        self.tabs.addTab(self.tab_topo, "Связи (0)")
+        self.tabs.setTabVisible(1, False)
 
 
-
-
-
-    def _on_topo_selection_changed(self):
-        self.topo_sel_poly_hl.reset(QgsWkbTypes.PolygonGeometry)
-        self.topo_sel_line_hl.reset(QgsWkbTypes.LineGeometry)
-        self.topo_sel_point_hl.reset(QgsWkbTypes.PointGeometry)
-
-        if not self.is_inspector_active:
-            return
-
-        items = self.topo_tree.selectedItems()
-        if not items:
-            return
-
-        map_crs = self.canvas.mapSettings().destinationCrs()
-        poly_geoms, line_geoms, point_geoms = [], [], []
-
-        for item in items:
-            data = item.data(0, Qt.UserRole)
-            if not data:
-                continue
-            layer = QgsProject.instance().mapLayer(data.get("layer_id"))
-            fid = data.get("fid")
-            if not isinstance(layer, QgsVectorLayer) or fid is None:
-                continue
-            feat = layer.getFeature(fid)
-            if not feat.isValid() or not feat.hasGeometry() or feat.geometry().isEmpty():
-                continue
-
-            geom = QgsGeometry(feat.geometry())
-            if layer.crs() != map_crs:
-                tr = QgsCoordinateTransform(layer.crs(), map_crs, QgsProject.instance())
-                geom.transform(tr)
-
-            gtype = geom.type()
-            if gtype == QgsWkbTypes.PolygonGeometry:
-                poly_geoms.append(geom)
-            elif gtype == QgsWkbTypes.LineGeometry:
-                line_geoms.append(geom)
-            elif gtype == QgsWkbTypes.PointGeometry:
-                point_geoms.append(geom)
-
-        if poly_geoms:
-            self.topo_sel_poly_hl.setToGeometry(QgsGeometry.collectGeometry(poly_geoms), None)
-        if line_geoms:
-            self.topo_sel_line_hl.setToGeometry(QgsGeometry.collectGeometry(line_geoms), None)
-        if point_geoms:
-            self.topo_sel_point_hl.setToGeometry(QgsGeometry.collectGeometry(point_geoms), None)
-
-    def clear_highlights(self):
-        self.vertex_marker.reset(QgsWkbTypes.PointGeometry)
-        self.part_highlight.reset(QgsWkbTypes.LineGeometry)
-        self.segment_highlight.reset(QgsWkbTypes.LineGeometry)
-        self.topo_poly_hl.reset(QgsWkbTypes.PolygonGeometry)
-        self.topo_line_hl.reset(QgsWkbTypes.LineGeometry)
-        self.topo_point_hl.reset(QgsWkbTypes.PointGeometry)
-        self.topo_sel_poly_hl.reset(QgsWkbTypes.PolygonGeometry)
-        self.topo_sel_line_hl.reset(QgsWkbTypes.LineGeometry)
-        self.topo_sel_point_hl.reset(QgsWkbTypes.PointGeometry)
 
